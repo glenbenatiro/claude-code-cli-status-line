@@ -23,7 +23,7 @@ The script runs from scratch every second for every open session, so starting pr
 
 - The script body runs inside `main`, so bash reads all of it before running any of it and replacing the file mid-run is safe. `shopt -s extglob` and `umask 077` stay above `main`: extglob must be on before the function is parsed.
 - `statusline-rate-limits.json` is shared by every session on the machine, so its format is a contract between versions of the script. Keep the keys; bump `version` for an incompatible change. A script never writes over a file with a newer `version`.
-- Only a fresh session (one that just heard from the API) writes the shared file. Don't add rules that compare timestamps or let idle sessions write; README "Shared rate limits" explains why.
+- Only a fresh copy (a running Claude Code that just heard from the API) writes the shared file. A copy decides that only against its own state file, `<session_id>.<CLAUDE_PID>`. Don't let one copy compare with another's values, don't pick readings by comparing timestamps, and don't let idle sessions write. README "Shared rate limits" explains why.
 - Treat the shared file as untrusted input: validate every value before using it in arithmetic or writing it back.
 
 ## Portability rules
@@ -40,7 +40,7 @@ It must work on Linux, macOS (Homebrew bash 4.2+) and native Windows (Git Bash, 
 2. Check the borders line up, with no locale set:
    `unset LANG LC_ALL LC_CTYPE; PLAIN=1 ./preview.sh full | LC_ALL=C.UTF-8 grep '^[│╭├╰]' | LC_ALL=C.UTF-8 awk '{print length}' | sort -u`
    It must print a single number. The locale is set only on `grep` and `awk`, so that the script itself still runs without one.
-3. `./test.sh` must print `all passed`. If you change how the rate limits are shared, add a step for the new case.
+3. `./test.sh` must print `all passed`. If you change how the rate limits are shared, add a step for the new case. `test.sh` sets `CLAUDE_PID` per run (`PID=`), so it doesn't pick up the one from the Claude Code session running it.
 4. If you add a field or a new kind of input, add or update a fixture for it.
 
 ## Commits and PRs
