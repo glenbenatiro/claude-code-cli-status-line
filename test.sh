@@ -7,6 +7,9 @@
 cd "$(dirname "$0")"
 tmp=$(mktemp -d); trap 'chmod -R u+w "$tmp"; rm -rf "$tmp"' EXIT
 export XDG_STATE_HOME="$tmp/state" CLAUDE_CONFIG_DIR="$tmp/config"
+# Each run plays one Claude Code process: CLAUDE_PID comes from $PID, 4242 unless set. PID= (empty)
+# plays a Claude Code that doesn't pass its process id. $TX is the transcript path, none unless set.
+unset CLAUDE_PID
 mkdir -p "$CLAUDE_CONFIG_DIR"
 shared="$CLAUDE_CONFIG_DIR/statusline-rate-limits.json"
 now=$(date +%s)
@@ -15,8 +18,8 @@ fails=0
 
 # run <session> <cost> [rate_limits JSON] -> OUT (the status line, colors stripped). Any stderr fails.
 run() {
-  OUT=$(printf '{"session_id":"%s","prompt_id":"p1","model":{"id":"m"},"cost":{"total_cost_usd":%s},"rate_limits":%s}' "$1" "$2" "${3:-null}" \
-    | bash statusline.sh 2>"$tmp/err" | sed 's/\x1b\[[0-9;]*m//g')
+  OUT=$(printf '{"session_id":"%s","prompt_id":"p1","model":{"id":"m"},"cost":{"total_cost_usd":%s},"rate_limits":%s,"transcript_path":"%s"}' "$1" "$2" "${3:-null}" "${TX-}" \
+    | CLAUDE_PID="${PID-4242}" bash statusline.sh 2>"$tmp/err" | sed 's/\x1b\[[0-9;]*m//g')
   if [ -s "$tmp/err" ]; then echo "FAIL  stderr from session $1: $(head -c 300 "$tmp/err")"; fails=$(( fails + 1 )); fi
 }
 # Payloads: seven <pct> [resets_at], five <pct> [resets_at], both <5h pct> <7d pct>
@@ -73,6 +76,56 @@ run new 0.25 "$(seven 25)"
 run drop 0.50 "$(seven 20)"
 check "a window that drops out of a reading is not fresh"             "$(fget .seven_day.used_percentage)" "25"
 
+echo "-- usage reset"
+run idle 0
+run idle 2.00 "$(seven 69)"
+run fresh 0
+run fresh 0.10 "$(seven 19)"
+check "a fresh lower reading replaces a higher one in the same window" "$(fget .seven_day.used_percentage)" "19"
+run idle 2.00 "$(seven 69)"
+check "an idle session with the pre-reset reading shows the new one"   "$(shown 7d)" "7d 19%"
+check "and can't put the old one back"                                 "$(fget .seven_day.used_percentage)" "19"
+
+echo "-- one session open in two terminals"
+PID=222 run dup 0
+PID=222 run dup 1.00 "$(seven 10)"
+PID=111 run dup 0
+PID=111 run dup 3.00 "$(seven 30)"
+for i in 1 2 3; do PID=222 run dup 1.00 "$(seven 10)"; PID=111 run dup 3.00 "$(seven 30)"; done
+PID=222 run dup 1.00 "$(seven 10)"
+check "the idle copy never writes, however the two copies interleave"  "$(fget .seven_day.used_percentage)" "30"
+check "and shows the active copy's reading"                            "$(shown 7d)" "7d 30%"
+PID=111 run dup 3.10 "$(seven 31)"
+check "the active copy still writes"                                   "$(fget .seven_day.used_percentage)" "31"
+
+echo "-- no process id (Claude Code before v2.1.214)"
+PID= run solo 0
+PID= run solo 3.00 "$(seven 40)"
+check "a single copy still writes"                                     "$(fget .seven_day.used_percentage)" "40"
+check "from a state file named by session only"                       "$([ -e "$XDG_STATE_HOME/claude-statusline/solo" ] && echo yes)" "yes"
+PID= run solo 1.00 "$(seven 12)"
+check "a second copy with a lower cost doesn't write"                  "$(fget .seven_day.used_percentage)" "40"
+PID= run solo 3.10 "$(seven 41)"
+check "and neither does the first, while both are open"                "$(fget .seven_day.used_percentage)" "40"
+check "both show the file"                                             "$(shown 7d)" "7d 40%"
+st="$XDG_STATE_HOME/claude-statusline/solo"; read -r a b c d e f g dbl rest < "$st"
+printf '%s %s %s %s %s %s %s %s %s\n' "$a" "$b" "$c" "$d" "$e" "$f" "$g" $(( dbl - 61 )) "$rest" > "$st"
+PID= run solo 3.20 "$(seven 42)"
+check "a minute after the last drop, the remaining copy writes again"  "$(fget .seven_day.used_percentage)" "42"
+
+echo "-- transcript size"
+tx="$tmp/transcript.jsonl"; head -c 2048 /dev/zero > "$tx"
+TX="$tx" run txs 0
+check "the session row shows the transcript size"                      "$([[ "$OUT" == *" · 2KB · "* ]] && echo yes)" "yes"
+head -c 1466000 /dev/zero >> "$tx"
+TX="$tx" run txs 0
+check "and the new size right after the transcript grows"              "$([[ "$OUT" == *" · 1.4MB · "* ]] && echo yes)" "yes"
+before=$(cat "$XDG_STATE_HOME/claude-statusline/txs.4242")
+TX="$tx" run txs 0
+check "an unchanged transcript leaves the state file alone"            "$(cat "$XDG_STATE_HOME/claude-statusline/txs.4242")" "$before"
+TX="$tmp/missing.jsonl" run txnone 0
+check "a missing transcript shows no size"                             "$([[ "$OUT" == *"B · "* ]] && echo shown || echo none)" "none"
+
 echo "-- observed_at"
 printf '{"version": 1, %s}\n' "$(entry seven_day 25 "$R" $(( now - 30 )) other)" > "$shared"
 run new 0.30 "$(seven 25)"
@@ -115,7 +168,7 @@ printf 'five 99 %s\nseven 99 %s\n' "$R5" "$R" > "$CLAUDE_CONFIG_DIR/statusline-r
 run fourth 0
 check "the old text file is removed"                                  "$([ -e "$CLAUDE_CONFIG_DIR/statusline-rate-limits" ] && echo present || echo gone)" "gone"
 check "and its values are not used"                                   "$(shown 7d)" "7d -"
-mkdir -p "$XDG_STATE_HOME/claude-statusline"; printf 'p1 5000000 5000000\n' > "$XDG_STATE_HOME/claude-statusline/legacy"
+mkdir -p "$XDG_STATE_HOME/claude-statusline"; printf 'p1 5000000 5000000\n' > "$XDG_STATE_HOME/claude-statusline/legacy.4242"
 run legacy 5.00 "$(seven 50)"
 check "an old 3-field state file is not fresh"                        "$(fget .)" "missing"
 run legacy 5.00 "$(seven 51)"
@@ -129,7 +182,7 @@ check "a read-only config dir gives no write and no error"            "$(fget .s
 run legacy 5.10 "$(seven 52)"
 check "and the session doesn't retry every second"                    "$(fget .seven_day.used_percentage)" "51"
 for i in $(seq 20 39); do run "par$i" 0; done
-for i in $(seq 20 39); do printf '{"session_id":"par%s","cost":{"total_cost_usd":1},"rate_limits":%s}' "$i" "$(seven "$i")" | bash statusline.sh >/dev/null 2>&1 & done; wait
+for i in $(seq 20 39); do printf '{"session_id":"par%s","cost":{"total_cost_usd":1},"rate_limits":%s}' "$i" "$(seven "$i")" | CLAUDE_PID=4242 bash statusline.sh >/dev/null 2>&1 & done; wait
 p=$(fget .seven_day.used_percentage)
 check "20 sessions writing at once leave a valid file"                "$(( p >= 20 && p <= 39 ))" "1"
 check "and no temp files"                                             "$(ls "$CLAUDE_CONFIG_DIR" | grep -c tmp)" "0"

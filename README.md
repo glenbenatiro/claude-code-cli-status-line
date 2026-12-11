@@ -11,7 +11,7 @@ A boxed, two-column status line for [Claude Code CLI](https://claude.ai/code). I
 │ 5h 72% (≤60%) · 02h 14m 00s    │ cache warm · 93% hit · 58m 00s │
 │ 7d 41% (≤28%) · 5d 08h 00m 00s │ cache w/r 8k/603k · out 2k     │
 ├────────────────────────────────┴────────────────────────────────┤
-│ v2.1.281 · 3f9c2a71 · Fix checkout flow                         │
+│ v2.1.281 · 3f9c2a71 · 1.4MB · Fix checkout flow                 │
 │ dir /home/user/projects/my-project · wt my-feature              │
 │ cwd /home/user/projects/my-project/web · git-wt feature-xyz     │
 ╰─────────────────────────────────────────────────────────────────╯
@@ -45,7 +45,7 @@ The hit rate is red under 50%, yellow from 50 to 94%, green from 95%.
 
 | Row | Example | Source field |
 |-----|---------|--------------|
-| Session | `v2.1.281 · 3f9c2a71 · Fix checkout flow` | `version`, first 8 characters of `session_id`, `session_name` (`unnamed` if unset) |
+| Session | `v2.1.281 · 3f9c2a71 · 1.4MB · Fix checkout flow` | `version`, first 8 characters of `session_id`, size of the transcript file at `transcript_path` (the same size the `/resume` list shows; left out until the transcript exists), `session_name` (`unnamed` if unset) |
 | `dir` | `dir /home/user/projects/my-project · wt my-feature` | `workspace.project_dir` (where Claude Code was launched, fixed for the session), current git branch as `br branch` (read from `.git/HEAD`, or a short commit hash when detached), and `wt name` when the session is in a Claude Code worktree session (`worktree.name`) |
 | `cwd` | `cwd /home/user/projects/my-project/web · git-wt feature-xyz` | `workspace.current_dir` (where Claude is working now), and `git-wt name` when that directory is inside any linked git worktree (`workspace.git_worktree`, however it was created). Shown only when it differs from `dir` or a worktree is present. |
 
@@ -90,15 +90,26 @@ The used % and the ceiling share one color, based on how much of the ceiling has
 | 71 to 99%            | Yellow | Approaching the limit |
 | 100%+                | Red    | At or over limit      |
 
-## Cost delta
+## Cost delta and per-copy state
 
-Claude Code only reports the session's total cost, and a status line command has no memory between runs. To show what the latest turn added, the script keeps one small file per session at:
+Claude Code only reports the session's total cost, and a status line command has no memory between runs. To show what the latest turn added, the script keeps one small file for each running Claude Code at:
 
 ```
-${XDG_STATE_HOME:-~/.local/state}/claude-statusline/<session_id>
+${XDG_STATE_HOME:-~/.local/state}/claude-statusline/<session_id>.<process id>
 ```
 
-It holds one line: the current `prompt_id`, the cost when that turn began, and the last cost seen (both in whole micro-dollars so the math stays in bash), then the session's last 5h and 7d readings (used % and `resets_at` for each, `-` when absent), which tell the shared rate limits when the session has just heard from the API (see Shared rate limits). A new `prompt_id` means a new turn, so the last cost becomes the baseline. A cost lower than the baseline (after `/clear`) resets it. The file is only rewritten when something changed, and it is saved at the end of a run, so a run that Claude Code cancels part way through leaves it as it was. The files are tiny and safe to delete at any time; the delta just restarts from zero. When a new session starts, files untouched for 30 days are deleted. Files from older versions are handled: decimal dollars start a fresh baseline, and the older three-field files simply have no readings yet.
+The process id comes from `CLAUDE_PID`, which Claude Code sets to its own process id in the processes it starts. One session resumed in two terminals runs as two Claude Code processes, or copies, with the same session id, and each copy gets its own file. Without `CLAUDE_PID` (Claude Code before v2.1.214) the file is named `<session_id>` and is shared by every copy of the session; see Shared rate limits for how that case is guarded.
+
+It holds one line:
+- the current `prompt_id`
+- the cost when that turn began, and the last cost seen, both in whole micro-dollars so the math stays in bash
+- this copy's last 5h and 7d readings, as used % and `resets_at` for each, or `-` when absent. These tell when the copy has just heard from the API (see Shared rate limits).
+- when a second copy of the session was last noticed (`0` for never)
+- the transcript size, in bytes
+
+A new `prompt_id` means a new turn, so the last cost becomes the baseline. A cost lower than the baseline (after `/clear`) resets it. The file is only rewritten when something changed, and it is saved at the end of a run, so a run that Claude Code cancels part way through leaves it as it was. The transcript is measured only when it was written after this file, so most refreshes don't measure it.
+
+The files are tiny and safe to delete at any time; the delta just restarts from zero. When a new copy starts, files untouched for 30 days are deleted. Files from older versions are handled: decimal dollars start a fresh baseline, and the older three-field files simply have no readings yet.
 
 ## Shared rate limits
 
@@ -117,10 +128,13 @@ ${CLAUDE_CONFIG_DIR:-~/.claude}/statusline-rate-limits.json
 ```
 
 - `used_percentage` and `resets_at` are Claude Code's own values. `observed_at` (Unix seconds) is when a session that had just heard from the API last confirmed the value; it is refreshed at most once a minute while the value stays the same. `session_id` is that session, the same id the status line shows and the session's transcript file is named after. A window is left out when no session has a reading for it.
-- Only a session that has just heard from the API writes the file. Claude Code gives no timestamp for the limits, so the script uses the cost: it only goes up when a response arrives. A session counts as fresh when its cost went up since its last run, or when one of its own readings changed (a rate-limited response can change the readings without costing anything).
+- Only a session that has just heard from the API writes the file. Claude Code gives no timestamp for the limits, so the script uses the cost: it only goes up when a response arrives. A copy counts as fresh when its cost went up since its last run, or when one of its own readings changed (a rate-limited response can change the readings without costing anything). Each copy compares only with its own state file (see Cost delta and per-copy state). If two copies shared one, each would take the other's values for news, and an idle copy would rewrite old numbers every second.
+- Without `CLAUDE_PID`, two copies of one session do share a state file. In one copy the cost never goes down (`/clear` starts a new session id), so a lower cost means another copy wrote the file. Neither copy then counts as fresh until a minute passes with no drop, which is about a minute after one copy closes. Other sessions keep the shared file current meanwhile.
 - Every other session shows the file's reading, and its own only when the file has none for that window, for example right after an upgrade, before any session has written the file. Idle sessions never write, so an old reading can't spread.
-- The newest reading wins, not the highest, because usage can drop inside a window, for example after a usage reset. Nothing compares times, so a clock that jumps can't mislead it; the timestamps are there for people and tools reading the file.
+- The newest reading wins, not the highest, because usage can drop inside a window, for example after a usage reset. A fresh lower reading replaces a higher one, and an idle session holding the old, higher reading can't put it back. Readings are never compared by time, so a clock that jumps can't mislead it; the timestamps are there for people and tools reading the file. The only clock-based rule is the one-minute wait above, which a clock jump can only lengthen or shorten.
 - The file is written to a temporary file and moved into place, so readers always see a whole file. It has mode 600 and holds only numbers and session ids. A missing, empty, corrupt or unexpectedly large file is ignored and replaced by the next write. A file with a newer `version`, from a newer copy of this script, is left alone.
+
+Claude Code's status line data has only the account-wide `five_hour` and `seven_day` limits (and `spend_limit` behind a gateway), so limits for a single model, such as a weekly limit for one model, can't be shown.
 
 The pacing ceiling and reset countdown are computed from the shown values as usual. Sharing only helps while another session is active on the same machine and account: with no session running, nothing refreshes the numbers. The file is safe to delete at any time, and `CLAUDE_CONFIG_DIR` keeps separate accounts apart. Earlier versions used a two-line text file, `statusline-rate-limits`; the script deletes it the first time it runs.
 
@@ -132,7 +146,7 @@ Claude Code runs the whole script from scratch on every refresh, so with `refres
 - Each table cell's display width is measured once and reused, both to size the columns and to pad the cell.
 - Everything else stays inside bash: text widths for the table are counted in bash, helpers return values in variables instead of `$(...)` (each of which forks a subshell), the clock uses bash's built-in time formatting, the cost math is integer math, and the git branch is read directly from `.git/HEAD`.
 - The shared rate-limit file is read with a bash builtin and parsed in the same `jq` call.
-- A few rare cases start a process: `wc -L` measures cells containing characters the script doesn't know the width of (emoji, CJK), `git` handles unusual repository layouts, `mkdir` and `find` run once when a new session starts, and `mv` replaces the shared file when a session has a newer reading.
+- A few rare cases start a process: `wc -L` measures cells containing characters the script doesn't know the width of (emoji, CJK), `git` handles unusual repository layouts, `mkdir` and `find` run once when a new copy starts, `wc -c` measures the transcript after it was written to, and `mv` replaces the shared file when a session has a newer reading.
 - The cost state is only written when it changes, and the shared file only when a session has a newer reading (or once a minute while one keeps confirming it). `umask` makes new files private, so no `chmod` is needed.
 - The whole script runs inside one function, which bash reads in full before running it. That costs a few milliseconds per run and means replacing the file while sessions are running it can never execute a mix of old and new code.
 
@@ -221,7 +235,7 @@ A working install leaves just two files next to your settings:
 - `statusline.sh`: the script itself
 - `statusline-rate-limits.json`: the shared rate-limit file, created when a session first has a reading to share (see Shared rate limits)
 
-The per-turn cost state lives outside `~/.claude`, under `${XDG_STATE_HOME:-~/.local/state}/claude-statusline/`.
+The per-copy state lives outside `~/.claude`, under `${XDG_STATE_HOME:-~/.local/state}/claude-statusline/`.
 
 ### Updating
 
@@ -267,7 +281,7 @@ If you are asking an LLM to install or modify this for you, pass it this context
 - On native Windows, the `command` must call Git Bash by full path (`"\"C:/Program Files/Git/bin/bash.exe\" ~/.claude/statusline.sh"`), because a plain `bash` may start WSL. See the Windows section
 - Paths in the JSON may be Windows paths with `\` separators. Code must never assume `/`, and any loop that walks up a path must be sure to end
 - After editing, `settings.json` must remain valid JSON. Merge the `statusLine` block into the existing file; do not replace it
-- The script reads JSON from stdin (piped from Claude Code) and writes colored text to stdout. It needs no credentials. Its only side effects are small files: the per-session cost state files (under `XDG_STATE_HOME`; ones untouched for 30 days are pruned when a new session starts) and the shared rate-limit file `statusline-rate-limits.json` (under `CLAUDE_CONFIG_DIR`, default `~/.claude`), both described above
+- The script reads JSON from stdin (piped from Claude Code) and writes colored text to stdout. It needs no credentials. Its only side effects are small files: the per-copy state files (under `XDG_STATE_HOME`; ones untouched for 30 days are pruned when a new copy starts) and the shared rate-limit file `statusline-rate-limits.json` (under `CLAUDE_CONFIG_DIR`, default `~/.claude`), both described above
 - To install or update, download to a temporary file and `mv` it over `statusline.sh` (the command in step 1), never write it in place
 - It runs every second, so changes should not add process launches per refresh; see Performance and Customization
 

@@ -43,6 +43,7 @@ eval "$(MSYS2_ARG_CONV_EXCL='*' jq -r --arg rl "$rl_json" '
   "effort=\(s(.effort.level))",
   "sname=\(s(.session_name))",
   "sid=\(s(.session_id))",
+  "tpath=\(s(.transcript_path))",
   "prompt_id=\(s(.prompt_id))",
   "ver=\(s(.version))",
   "cost_u=\(n(.cost.total_cost_usd * 1000000))",
@@ -110,6 +111,19 @@ fmt_tok() {
   else
     REPLY="$n"
   fi
+}
+
+# File size in 1024 steps, rounded, with one decimal below 10 of a unit: 512B, 8.2KB, 340KB, 1.4MB, 12MB
+fmt_size() {
+  local b="$1" u unit=1 t; REPLY=""; [ -z "$b" ] && return
+  for u in B KB MB GB; do
+    { [ "$b" -lt $(( unit * 1024 )) ] || [ "$u" = GB ]; } && break
+    unit=$(( unit * 1024 ))
+  done
+  if [ "$u" = B ]; then REPLY="${b}B"; return; fi
+  t=$(( (b * 10 + unit / 2) / unit ))   # tenths of a unit
+  if [ "$t" -lt 100 ] && [ $(( t % 10 )) -ne 0 ]; then REPLY="$(( t / 10 )).$(( t % 10 ))$u"
+  else REPLY="$(( (b + unit / 2) / unit ))$u"; fi
 }
 
 # Whole seconds as 02h 03m 39s (a day or more: 5d 10h 12m 08s). Hours, minutes and seconds are
@@ -200,29 +214,52 @@ if [ -n "$cost_u" ]; then
   printf -v cost_fmt '$%d.%02d' $(( c / 100 )) $(( c % 100 ))
 fi
 
-# Cost added by the most recent turn. The status line is stateless, so remember per session the
-# cost when the current prompt began (= the last cost seen before prompt_id changed).
-# Costs are kept in whole micro-dollars so the math stays in bash. The same file keeps this session's
-# last 5h and 7d readings, to tell when the session is fresh (see "Shared rate limits" below).
-cost_delta_fmt="" state_file="" rl_fresh=0
+# Per-copy state. The status line is stateless, so a small state file remembers, for each running
+# Claude Code (a "copy" of a session), what the previous run saw:
+#   prompt_id  turn_start_cost  last_cost  5h_pct 5h_reset  7d_pct 7d_reset  doubled_at  transcript_bytes
+# Costs are whole micro-dollars so the math stays in bash; "-" marks a value that was absent.
+#
+# The file is named <session id>.<Claude Code process id>. One session resumed in two terminals runs as
+# two copies with the same session id, and if they shared one file each copy would compare itself with
+# the other's values and take the difference for news (see "Shared rate limits" below). Claude Code puts
+# its process id in CLAUDE_PID for the processes it starts, this script included, on every platform.
+# Without it (Claude Code before v2.1.214) the file is per session, guarded by doubled_at below.
+cost_delta_fmt="" state_file="" rl_fresh=0 cc_pid="" tx_bytes="" tx_measured=0
+[[ "${CLAUDE_PID:-}" =~ ^[0-9]+$ ]] && [ "$CLAUDE_PID" -gt 1 ] && cc_pid="$CLAUDE_PID"
 if [ -n "$sid" ] && [ -n "$cost_u" ]; then
   state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/claude-statusline"
-  state_file="$state_dir/$sid"
-  st_prompt="" st_start="" st_last="" st_r5p="" st_r5r="" st_r7p="" st_r7r=""
-  [ -r "$state_file" ] && read -r st_prompt st_start st_last st_r5p st_r5r st_r7p st_r7r _ < "$state_file"
+  state_file="$state_dir/$sid${cc_pid:+.$cc_pid}"
+  st_prompt="" st_start="" st_last="" st_r5p="" st_r5r="" st_r7p="" st_r7r="" st_dbl="" st_tx=""
+  [ -r "$state_file" ] && read -r st_prompt st_start st_last st_r5p st_r5r st_r7p st_r7r st_dbl st_tx _ < "$state_file"
   # Files from older versions stored dollars as decimals; start a fresh baseline for those.
   [[ "$st_start" =~ ^[0-9]+$ && "$st_last" =~ ^[0-9]+$ ]] || st_prompt=""
-  # Fresh: this session has just heard from the API, so its 5h and 7d readings are the newest anywhere.
+  [[ "$st_dbl" =~ ^[0-9]+$ ]] || st_dbl=0
+  [[ "$st_tx" =~ ^[0-9]+$ ]] || st_tx=""
+  # Fresh: this copy has just heard from the API, so its 5h and 7d readings are the newest anywhere.
   # Its cost only goes up when a response arrives, and a response can also change a reading without
   # costing anything (a 429). A reading that disappears is Claude Code dropping a window at its reset,
-  # not news. Files from older versions keep no readings (3 fields), so after an upgrade a session
-  # isn't fresh until its cost goes up or a reading changes.
+  # not news. Files from older versions keep no readings (3 fields), so after an upgrade a copy isn't
+  # fresh until its cost goes up or a reading changes.
   if [ -n "$st_prompt" ]; then
-    [ "$cost_u" -gt "$st_last" ] && rl_fresh=1
-    if [ -n "$st_r7r" ]; then
-      [ -n "$o5p" ] && [ "$o5p ${o5r:--}" != "$st_r5p $st_r5r" ] && rl_fresh=1
-      [ -n "$o7p" ] && [ "$o7p ${o7r:--}" != "$st_r7p $st_r7r" ] && rl_fresh=1
+    # Within one copy the cost never goes down: /clear starts a new session id. Without a process id,
+    # a lower cost means a second copy of this session shares the file. Neither copy can then tell its
+    # own news from the other's values, so neither counts as fresh until a minute passes with no drop,
+    # which is about a minute after one copy closes. Other sessions keep the shared file current.
+    [ -z "$cc_pid" ] && [ "$cost_u" -lt "$st_last" ] && st_dbl=$now
+    if [ $(( now - st_dbl )) -ge 60 ]; then
+      [ "$cost_u" -gt "$st_last" ] && rl_fresh=1
+      if [ -n "$st_r7r" ]; then
+        [ -n "$o5p" ] && [ "$o5p ${o5r:--}" != "$st_r5p $st_r5r" ] && rl_fresh=1
+        [ -n "$o7p" ] && [ "$o7p ${o7r:--}" != "$st_r7p $st_r7r" ] && rl_fresh=1
+      fi
     fi
+  fi
+  # Transcript size. Measuring it starts a process, so measure only when the transcript was written
+  # after this state file (a builtin test), or when no size is known yet; saving the new size below
+  # rewrites the state file, which resets the comparison.
+  tx_bytes="$st_tx"
+  if [ -n "$tpath" ] && [ -f "$tpath" ] && { [ -z "$st_tx" ] || [ "$tpath" -nt "$state_file" ]; }; then
+    tx_bytes=$(wc -c < "$tpath" 2>/dev/null); tx_bytes="${tx_bytes//[^0-9]/}"; tx_measured=1
   fi
   # The state file is space-separated, so keep the prompt id to characters a real id uses.
   cur_prompt="${prompt_id//[^A-Za-z0-9_-]/}"; cur_prompt="${cur_prompt:--}"
@@ -308,9 +345,11 @@ fi
 
 # Save the cost state only now. Claude Code kills a run when a newer update arrives; saving it earlier
 # would mark this response as seen even if the run died before sharing its readings.
+# A measured transcript is always saved, even at the same size, so the state file is newer than the
+# transcript again and the next run doesn't measure it once more.
 if [ -n "$state_file" ] && [ "$rl_saved" = 1 ]; then
-  st_new="$cur_prompt $turn_start $cost_u ${o5p:--} ${o5r:--} ${o7p:--} ${o7r:--}"
-  if [ "$st_new" != "$st_prompt $st_start $st_last $st_r5p $st_r5r $st_r7p $st_r7r" ]; then
+  st_new="$cur_prompt $turn_start $cost_u ${o5p:--} ${o5r:--} ${o7p:--} ${o7r:--} $st_dbl ${tx_bytes:--}"
+  if [ "$tx_measured" = 1 ] || [ "$st_new" != "$st_prompt $st_start $st_last $st_r5p $st_r5r $st_r7p $st_r7r $st_dbl ${st_tx:--}" ]; then
     if [ ! -e "$state_file" ]; then
       # A new session: create the folder if needed, and tidy up once rather than on every refresh:
       # state files untouched for 30 days, and shared-file temp files left by runs killed mid-write.
@@ -438,7 +477,8 @@ design_table() {
   [ -n "$cu_out" ] && { fmt_tok "$cu_out"; co="$REPLY"; }
   V2+=("cache w/r ${cw}/${cr} · out ${co}")
   local vtxt="-"; [ -n "$ver" ] && vtxt="v$ver"
-  join_by "$D" "${GRAY}${vtxt}${RST}" "${GRAY}${sid_short:--}${RST}" "$session_txt"; local sess_txt="$REPLY"
+  fmt_size "$tx_bytes"; local tx_txt="${REPLY:+${GRAY}${REPLY}${RST}}"
+  join_by "$D" "${GRAY}${vtxt}${RST}" "${GRAY}${sid_short:--}${RST}" "$tx_txt" "$session_txt"; local sess_txt="$REPLY"
 
   local rows=${#V[@]}; [ ${#V2[@]} -gt "$rows" ] && rows=${#V2[@]}
   # Measure every cell once; the widths size the columns and then pad the cells.
